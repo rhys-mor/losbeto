@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.119.0-CHAINPROOF.
+Current release: 48.120.0-TRUECACHE.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan (48.113), with
 a durable debit/delivery journal for crash recovery (48.114); pending payments are
@@ -2652,7 +2652,14 @@ class Market:
                                       socket.timeout, TimeoutError, ConnectionError, OSError)
                     failure_kinds.append("network" if isinstance(e, network_errors) else "exception")
             if errors:
-                log.warning(f"top_coins indisponível: {'; '.join(errors)[:240]}")
+                # v48.120.0: 429/408/5xx/rede = limite ou queda passageira da API pública (há
+                # last-good e pré-gate); só falha estrutural (schema, 401/403/404…) é WARNING.
+                _transitorio = bool(failure_kinds) and all(
+                    k == "network" or (k.startswith("http:") and k[5:].isdigit()
+                                       and int(k[5:]) in (408, 425, 429, 500, 502, 503, 504))
+                    for k in failure_kinds)
+                (log.info if _transitorio else log.warning)(
+                    f"top_coins indisponível: {'; '.join(errors)[:240]}")
             # A 48.115 só usa last-good para indisponibilidade transitória comprovada.
             # O registro também classifica o [] servido pelo cache de 60 s nas chamadas seguintes.
             _failure_store = globals().get("_v4115_top_failure_store")
@@ -19653,6 +19660,7 @@ _DEMAND_DISCOVERY_STEMS = frozenset((
     "prices", "catalog", "bazaar", "rss", "feed", "atom", "docs"))
 _DEMAND_DISCOVERY_PREFIX = ("llms-", "llms_", "openapi", "swagger", "asyncapi", "agent-",
                             "x402", "mcp-", "ai-plugin", "ai-catalog")
+_DEMAND_DISCOVERY_EXT = _DEMAND_DATA_EXT | {"yaml", "yml"}   # v48.120.0: openapi.js não é descoberta
 _DEMAND_BUILD_FILE = re.compile(
     r"^(?:jenkinsfile|dockerfile|containerfile|makefile|gnumakefile|vagrantfile|procfile|"
     r"gemfile|rakefile|pipfile|brewfile|caddyfile|justfile|taskfile|earthfile|tiltfile|"
@@ -19679,7 +19687,8 @@ def _demand_file_probe(path: str) -> str:
     if ext not in _DEMAND_FILE_EXT and ext not in _DEMAND_DATA_EXT:
         return ""                        # PETR4.SA, BRK.B, EUR.USD, vitalik.eth: não é arquivo
     low = stem.lower()
-    if low in _DEMAND_DISCOVERY_STEMS or low.startswith(_DEMAND_DISCOVERY_PREFIX):
+    if ((low in _DEMAND_DISCOVERY_STEMS or low.startswith(_DEMAND_DISCOVERY_PREFIX))
+            and ext in _DEMAND_DISCOVERY_EXT):
         return ""                        # documento de descoberta de agente: fluxo normal decide
     base = "/" + "/".join(segs[:-1] + [stem])
     if stem and (base in BASE_PRICES or base in globals().get("_AUTO_ALIASES", {})
@@ -20062,6 +20071,23 @@ def _ml_house_dominates(hs: dict, limit=None) -> bool:
         return False
 
 
+def _ml_outside_below_floor(hs: dict) -> bool:
+    """v48.120.0: a casa é a maioria das vendas da hora e a parte de FORA, sozinha, não chega ao
+    piso do alerta 'buyer' (ML_BUYER_ALERT_MIN_SALES vendas ou ML_BUYER_ALERT_MIN_USD). Caso real
+    28/nov 00h UTC: 34 de 38 vendas da rodada Algorand do operador (89,5%; 99% da receita) e 4
+    compras de US$0,001 de fora — o corte de 90% em vendas falhou por 0,5 ponto."""
+    try:
+        n = int((hs or {}).get("sales", 0) or 0)
+        hn = int((hs or {}).get("house_sales", 0) or 0)
+        rev = float((hs or {}).get("revenue", 0.0) or 0.0)
+        hrev = float((hs or {}).get("house_revenue", 0.0) or 0.0)
+        ext_n, ext_rev = max(0, n - hn), max(0.0, rev - hrev)
+        return (n > 0 and hn > ext_n and ext_n < _ML_BUYER_MIN_SALES
+                and ext_rev < _ML_BUYER_MIN_USD)
+    except Exception:
+        return False
+
+
 def _ml_score_current_hour() -> dict:
     """Pontua a ultima hora COMPLETA; anomalia -> log + arquivo + Telegram (1/6h)."""
     if not _ML_SK:
@@ -20094,7 +20120,7 @@ def _ml_score_current_hour() -> dict:
                     sev = "house"
                 else:
                     _hs = _ml_hour_house_share()
-                    if _ml_house_dominates(_hs):
+                    if _ml_house_dominates(_hs) or _ml_outside_below_floor(_hs):
                         sev = "house"
                         out["house_share"] = {"sales": f"{_hs['house_sales']}/{_hs['sales']}",
                                               "revenue": f"{_hs['house_revenue']:.4f}/{_hs['revenue']:.4f}"}
@@ -20108,10 +20134,10 @@ def _ml_score_current_hour() -> dict:
                 _ml_score_current_hour._last_alert = time.time()
                 _notify_telegram(
                     f"🧠 *ANOMALIA OPERACIONAL*\n\n"
-                    f"Ultima hora fora do padrao (score {score}):\n"
+                    f"Última hora fora do padrão (score {score}):\n"
                     f"• requests: {cur[0]} · IPs: {cur[1]}\n"
                     f"• vendas: {cur[2]} · receita: ${cur[3]:.4f} · pagadores: {cur[4]}\n\n"
-                    f"IsolationForest treinado em {_ML_IF['n']}h do proprio node.")
+                    f"IsolationForest treinado em {_ML_IF['n']}h do próprio node.")
             (log.info if sev == "house" else log.warning)(f"🧠 ANOMALIA: {out}")
         return out
     except Exception as e:
@@ -40964,7 +40990,7 @@ def _v4842_finalize_pending(pending, proof, header_hash=""):
                 log.info(f"🔗 funil reconciliado: 402→settle rid={rid} {endpoint} ({chain})")
         except Exception:
             pass
-        log.warning(f"✅ PAGAMENTO RECONCILIADO {endpoint} tx={tx_sig} amount=${amount:.6f}")
+        log.info(f"✅ PAGAMENTO RECONCILIADO {endpoint} tx={tx_sig} amount=${amount:.6f}")
         _notify_telegram(f"💰✅ Reconciliação: ${amount:.6f} USDC em {endpoint} ({chain})\nTX: {tx_sig}")
     return True, ("ok-reconciled" if committed else "idempotent-payment"), _v4842_receipt_info(
         endpoint, req, tx_sig, payer or (receipt or {}).get("payer", ""),
@@ -41860,7 +41886,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.119.0-CHAINPROOF"
+VERSION = "48.120.0-TRUECACHE"
 
 
 import ipaddress as _ipaddr_w
@@ -46801,6 +46827,11 @@ def _evm_rpc_call(network: str, method: str, params: list, timeout: int = 10):  
     urls = _v4119_rpc_urls(chain)
     now = time.time()
     live = [u for u in urls if float(_V4119_RPC_DEAD.get(u, 0)) <= now]
+    if not live and urls:
+        # v48.120.0: todos em quarentena → UMA sonda, no RPC cuja quarentena vence primeiro.
+        # Não reativa todos (a rajada de 401/403 que a quarentena evita) e não espera 1 h:
+        # o reconciliador já espaça as tentativas (até ~4 min) e a sonda que responde reabre.
+        live = [min(urls, key=lambda u: float(_V4119_RPC_DEAD.get(u, 0)))]
     if not live:
         # Não reativar todos imediatamente: isso repetiria a rajada de 401/403.
         # A mensagem segura preserva a deduplicação sem reter traceback/frames com URLs.
@@ -46825,6 +46856,7 @@ def _evm_rpc_call(network: str, method: str, params: list, timeout: int = 10):  
             j = r.json()
             # result:null é válido (ex.: receipt ainda inexistente); ausência de result não é.
             if isinstance(j, dict) and "result" in j and not j.get("error"):
+                _V4119_RPC_DEAD.pop(url, None)        # v48.120.0: respondeu → sai da quarentena
                 return j.get("result")
             err_obj = (j.get("error") if isinstance(j, dict) else None) or "invalid-json-rpc-envelope"
             err = str(err_obj)[:200]
@@ -46840,9 +46872,11 @@ def _evm_rpc_call(network: str, method: str, params: list, timeout: int = 10):  
 
 def _v4119_rpc_warn(network, txh, err):
     msg = _v4119_redact(err)[:220]
+    # v48.120.0: a mesma falha vinda de outro RPC (sonda em rodízio) é o mesmo incidente.
+    key = re.sub(r"^[A-Za-z0-9.-]+:\s*", "", msg)[:80]
     first = True
     try:
-        first = LEDGER.cache_claim(f"rpcwarn:{network}:{msg[:80]}", 900)
+        first = LEDGER.cache_claim(f"rpcwarn:{network}:{key}", 900)
     except Exception:
         pass
     if first:
@@ -46960,6 +46994,354 @@ def _v4104_failures_24h() -> dict:  # noqa: F811 — camada 48.119.0: + pagos ag
     return out
 
 
+# ============================================================================================
+# v48.120.0-TRUECACHE — camada (auditoria de 28/nov sobre a 48.119 em produção, GitHub 55e9168)
+# ============================================================================================
+# Produção 48.119 (28/nov, 00:10→22:01 UTC, 0 ERROR, 24 WARNING). Os dois estornos do dia
+# pararam as duas rodadas do indexador:
+#  - 00:24 /telescope pago na Algorand virou 503 + estorno de $0.01. A NASA não respondeu (Read
+#    timeout 2×20 s = 42 s de espera) e a fábrica serviu a última cópia boa (81.877 s, dentro das
+#    24 h da 48.33.2), mas o rótulo stale/age_s ficava DENTRO de "data" (ou nem existia, quando o
+#    pick é um texto) e a camada da verdade (48.104) só aceita dado velho rotulado no TOPO: o dado
+#    pronto foi descartado. A rodada Algorand parou em 34/106.
+#  - 02:01 /bundle pago na Base estornou $0.04: o item /sentiment tomou 429 da CoinGecko. O
+#    last-good da 48.115 vale para /sentiment, mas olhava request.path, que dentro do bundle é
+#    "/_batch_internal". A rodada Base parou em 101/106.
+# E mais:
+#  - 01:20 "ANOMALIA OPERACIONAL" no Telegram por causa da rodada do próprio operador: 34 de 38
+#    vendas (89,5%) e 99% da receita eram da casa; o corte de 90% em vendas falhou por 0,5 pp.
+#  - "Falhas (24h)": 1 estornada no painel e no relatório; o Telegram mostrou 2 estornos (o
+#    parcial do /bundle e o do claim-transfer não gravam kind='refunded').
+# As trocas pontuais (fora desta camada) estão no patch: _ml_outside_below_floor no alerta de
+# anomalia (e acentos), top_coins 429 deixa de ser WARNING, quarentena total dos RPCs EVM faz 1
+# sonda em vez de esperar 1 h, /openapi.js sai do radar de produto, reconciliação em INFO.
+
+_V4120_FACTORY_FETCH_PREV = _factory_fetch            # versões anteriores, guardadas p/ diagnóstico
+_V4120_MAKE_FACTORY_PREV = _make_factory_handler
+_V4120_PREFLIGHT_PREV = _preflight_unavailable
+_V4120_CALL_PREV = _v4104_call
+_V4120_LG_ALLOWED_PREV = _v4115_lg_allowed
+_V4120_BATCH_EXEC_PREV = _batch_exec
+_V4120_FAIL_PREV = _v4104_failures_24h
+
+# --------------------------------------------------------------------------------------------
+# 1) fábrica: a última cópia boa servida é rotulada no topo e vendida; upstream fora sem cópia
+#    para aquele pedido é recusado ANTES do 402 por alguns minutos (um estorno, não um por cliente)
+# --------------------------------------------------------------------------------------------
+_V4120_FACTORY_DOWN_S = max(60, int(os.environ.get("FACTORY_DOWN_GATE_S", "300")))
+_V4120_SLOW_ERRORS = (requests.exceptions.Timeout, requests.exceptions.ConnectionError)
+
+
+def _v4120_factory_target(spec, params):
+    """(url, pick) montados exatamente como na 48.33.4; None se faltar parâmetro."""
+    from urllib.parse import quote
+    url = str((spec or {}).get("upstream") or "")
+    for k, v in (params or {}).items():
+        url = url.replace("{" + str(k) + "}", quote(str(v), safe=""))
+    if "{" in url or "}" in url:
+        return None
+    pick = str((spec or {}).get("pick") or "").strip()
+    if pick:
+        for k, v in (params or {}).items():
+            pick = pick.replace("{" + str(k) + "}", str(v))
+    return url, pick
+
+
+def _v4120_factory_lg_rec(url, pick):
+    """Registro last-good ainda dentro de _FACTORY_LG_MAX_AGE_S, ou None."""
+    try:
+        rec = (_factory_lg_read() or {}).get(_factory_lg_key(url, pick))
+        if isinstance(rec, dict) and 0 <= time.time() - float(rec.get("ts", 0)) < _FACTORY_LG_MAX_AGE_S:
+            return rec
+    except Exception:
+        pass
+    return None
+
+
+def _factory_fetch(spec, params, _allow_cache=True):  # noqa: F811 — 48.120.0
+    """48.33.4 + 48.120.0: (1) ao servir a última cópia boa, marca _FACTORY_CTX.last_good para o
+    handler subir stale/age_s ao topo; (2) timeout/conexão na 1ª tentativa com cópia boa à mão →
+    entrega a cópia já, sem uma segunda espera de FACTORY_TIMEOUT_S; (3) erro do upstream sem
+    caminho nem query (a URL da fábrica pode carregar api_key). Modo sonda continua sem cache."""
+    try:
+        _FACTORY_CTX.last_good = None
+    except Exception:
+        pass
+    target = _v4120_factory_target(spec, params)
+    if target is None:
+        return False, "missing required param"
+    url, pick = target
+    ok_u, why_u = _factory_upstream_ok(url)
+    if not ok_u:
+        return False, f"upstream blocked: {why_u}"
+    _probe_mode = bool(getattr(_FACTORY_CTX, "probe", False))
+    _use_cache = _FACTORY_LG_ON and _allow_cache and not _probe_mode
+
+    def _once():
+        r = _factory_http_get(url)
+        if r.status_code != 200:
+            return False, f"upstream HTTP {r.status_code}"
+        if len(r.content or b"") > FACTORY_MAX_BYTES:
+            return False, "upstream response too large"
+        data = r.json()
+        if pick:
+            node = data
+            for part in pick.split("."):
+                if part == "":
+                    continue
+                if isinstance(node, dict):
+                    node = node.get(part)
+                elif isinstance(node, list) and part.isdigit():
+                    i = int(part)
+                    node = node[i] if 0 <= i < len(node) else None
+                else:
+                    return False, f"pick lost at '{part}'"
+            if node is None:
+                return False, "pick resolved to null"
+            data = node
+        return True, data
+
+    err = "unknown"
+    for tentativa in range(2):
+        slow = False
+        try:
+            ok, out = _once()
+        except Exception as e:
+            ok, out = False, _v4119_redact(e)[:160]
+            slow = isinstance(e, _V4120_SLOW_ERRORS)
+        if ok:
+            if _use_cache:
+                try:
+                    lg = _factory_lg_read()
+                    lg[_factory_lg_key(url, pick)] = {"ts": int(time.time()), "data": out}
+                    _factory_lg_write(lg)
+                except Exception:
+                    pass
+            return True, out
+        err = out
+        if tentativa == 0:
+            if slow and _use_cache and _v4120_factory_lg_rec(url, pick) is not None:
+                break           # já esperou um timeout inteiro: a cópia boa sai agora
+            time.sleep(2)       # respiro — transitório de fonte free costuma passar
+
+    if _use_cache:
+        rec = _v4120_factory_lg_rec(url, pick)
+        if rec is not None:
+            data = rec.get("data")
+            age = int(max(0.0, time.time() - float(rec.get("ts", 0))))
+            safe = _v4119_redact(err)[:120]
+            if isinstance(data, dict):
+                data = dict(data)
+                data["stale"] = True
+                data["served_from"] = "last-good cache"
+                data["age_s"] = age
+                data["upstream_error"] = safe
+            try:
+                _FACTORY_CTX.last_good = {"age_s": age, "upstream_error": safe,
+                                          "source_ts": int(rec.get("ts", 0))}
+            except Exception:
+                pass
+            log.info(f"🏭 factory last-good: {_v4119_host(url)} servido do cache ({age}s) — "
+                     f"upstream: {safe[:60]}")
+            return True, data
+    return False, _v4119_redact(err)[:160]
+
+
+def _v4120_factory_down_mark(path, why):
+    try:
+        LEDGER.cache_set(f"factory:down:{path}", {"ts": int(time.time()),
+                                                  "why": _v4119_redact(why)[:120]})
+    except Exception:
+        pass
+
+
+def _v4120_factory_down_clear(path):
+    try:
+        key = f"factory:down:{path}"
+        if LEDGER.cache_get(key, 86400) is None:
+            return
+        with LEDGER.lock, LEDGER._conn() as c:
+            c.execute("DELETE FROM cache WHERE key=?", (key,))
+    except Exception:
+        pass
+
+
+def _make_factory_handler(path):  # noqa: F811 — 48.120.0
+    """O mesmo produto da fábrica; a cópia boa servida sai com stale/served_from/age_s no TOPO
+    (a camada da verdade e o comprador leem ali) e o erro do upstream sai sem caminho/query."""
+    inner = _V4120_MAKE_FACTORY_PREV(path)
+
+    def _h_factory():
+        try:
+            _FACTORY_CTX.last_good = None
+        except Exception:
+            pass
+        try:
+            out = inner()
+            lg = getattr(_FACTORY_CTX, "last_good", None)
+        finally:
+            try:
+                _FACTORY_CTX.last_good = None
+            except Exception:
+                pass
+        probe = bool(getattr(_FACTORY_CTX, "probe", False))
+        if isinstance(out, dict) and out.get("error"):
+            out = dict(out)
+            detail = _v4119_redact(out.get("detail"))[:200]
+            out["detail"] = detail
+            if (not probe and out.get("error") == "upstream_failed"
+                    and not detail.startswith(("missing required param", "upstream blocked"))):
+                _v4120_factory_down_mark(path, detail)
+            return out
+        if isinstance(out, dict) and lg:
+            out = dict(out)
+            out.update({"stale": True, "served_from": "last-good cache",
+                        "age_s": int(lg.get("age_s") or 0),
+                        "upstream_error": str(lg.get("upstream_error") or "")[:120]})
+            ev = getattr(_V4104_UPL, "events", None)
+            if isinstance(ev, list):      # prova do dado servido, como o last-good da 48.115
+                _v4111_ev_add(ev, "cache:factory:last-good", True)
+            if not probe:
+                _v4120_factory_down_mark(path, out["upstream_error"])
+        elif isinstance(out, dict) and not probe:
+            _v4120_factory_down_clear(path)
+        return out
+
+    _h_factory.__name__ = "_h_factory"
+    return _h_factory
+
+
+def _v4120_factory_gate(path):
+    """Upstream da fábrica falhou há menos de FACTORY_DOWN_GATE_S e não há cópia boa para ESTE
+    pedido: 503 grátis antes do 402 (antes, cada comprador pagava e recebia estorno)."""
+    if path not in (_FACTORY.get("owned") or ()):
+        return None
+    try:
+        rec = LEDGER.cache_get(f"factory:down:{path}", _V4120_FACTORY_DOWN_S)
+    except Exception:
+        rec = None
+    if not isinstance(rec, dict):
+        return None
+    spec = (_FACTORY.get("items") or {}).get(path) or {}
+    params = dict(spec.get("params") or {})
+    try:
+        for k in list(params):
+            v = request.args.get(k)
+            if v is not None and str(v).strip() != "":
+                params[k] = str(v)[:120]
+    except RuntimeError:
+        pass
+    target = _v4120_factory_target(spec, params)
+    if target is not None and _FACTORY_LG_ON and _v4120_factory_lg_rec(*target) is not None:
+        return None             # há cópia boa para este pedido: vende com a idade declarada
+    left = max(1, _V4120_FACTORY_DOWN_S - int(time.time() - float(rec.get("ts") or 0)))
+    body, code = _unavailable_body(
+        "The upstream source of this product failed its last live call and there is no recent "
+        "validated copy for these parameters, so it is not being sold right now; it is retried "
+        "automatically after the wait.", left)
+    body.update(endpoint=path, upstream_down=True)
+    return body, code
+
+
+def _preflight_unavailable(path: str):  # noqa: F811 — camada 48.120.0
+    g = _v4120_factory_gate(path)
+    if g is not None:
+        _v4112_gate_log(path, g[0].get("error"))
+        return g
+    return _V4120_PREFLIGHT_PREV(path)
+
+
+# --------------------------------------------------------------------------------------------
+# 2) /bundle, /batch e a sonda de retomada: a política de cada produto vale para o item
+# --------------------------------------------------------------------------------------------
+def _v4104_call(fn, path: str = "", quiet: bool = False):  # noqa: F811 — 48.120.0
+    """A mesma camada da verdade; só empilha o caminho lógico por thread. Dentro de
+    _batch_exec o request.path é "/_batch_internal", e a política por produto (ex.: last-good
+    do top 50 para /sentiment) não reconhecia o item."""
+    st = getattr(_V4104_UPL, "paths", None)
+    if not isinstance(st, list):
+        st = []
+        _V4104_UPL.paths = st
+    st.append(str(path or ""))
+    try:
+        return _V4120_CALL_PREV(fn, path, quiet)
+    finally:
+        if st:
+            st.pop()
+
+
+def _v4115_lg_allowed() -> bool:  # noqa: F811 — 48.120.0
+    """Mesma lista TOP_COINS_LAST_GOOD_PATHS; vale pelo caminho lógico do item (pilha da
+    camada da verdade) além do request.path. Nada fica mais permissivo para quem compara preço
+    ao vivo: o item precisa estar na lista."""
+    if getattr(_V4104_UPL, "warming", False):
+        return False
+    st = getattr(_V4104_UPL, "paths", None) or ()
+    if any(p in _V4115_LG_PATHS for p in st):
+        return True
+    return _V4120_LG_ALLOWED_PREV()
+
+
+def _batch_exec(handler, params: dict):  # noqa: F811 — 48.120.0
+    """Cada item leva o PRÓPRIO rótulo de frescor (input_freshness/stale_inputs). Antes o rótulo
+    ia só para o topo do /bundle, e um item seguinte que lia a fonte ao vivo o apagava."""
+    try:
+        from flask import g as _g
+        outer = getattr(_g, "_v4115_stale_inputs", None)
+        _g._v4115_stale_inputs = {}
+    except Exception:
+        return _V4120_BATCH_EXEC_PREV(handler, params)
+    mine = {}
+    try:
+        raw = _V4120_BATCH_EXEC_PREV(handler, params)
+    finally:
+        try:
+            mine = dict(getattr(_g, "_v4115_stale_inputs", None) or {})
+            merged = dict(outer) if isinstance(outer, dict) else {}
+            merged.update(mine)
+            _g._v4115_stale_inputs = merged if merged else outer
+        except Exception:
+            mine = {}
+    if mine:
+        try:
+            body = raw[0] if isinstance(raw, tuple) and raw else raw
+            if isinstance(body, dict) and not body.get("error"):
+                fr = body.get("input_freshness")
+                if fr is None or isinstance(fr, dict):
+                    fr = dict(fr or {})
+                    fr.update(mine)
+                    body["input_freshness"] = fr
+                    body["stale_inputs"] = True
+        except Exception:
+            pass
+    return raw
+
+
+# --------------------------------------------------------------------------------------------
+# 3) "Falhas (24h)": estornadas = créditos de estorno emitidos (todos os caminhos)
+#    (a regra nova da anomalia horária é _ml_outside_below_floor, no bloco da 48.86)
+# --------------------------------------------------------------------------------------------
+def _v4104_failures_24h() -> dict:  # noqa: F811 — camada 48.120.0
+    """O estorno parcial do /bundle e o do claim-transfer emitem crédito sem gravar
+    kind='refunded'; o painel dizia 1 estornada com 2 estornos no Telegram. A contagem passa a
+    ser a dos créditos de estorno emitidos em 24 h (nunca menor que a antiga)."""
+    out = dict(_V4120_FAIL_PREV())
+    try:
+        with LEDGER._conn() as c:
+            r = c.execute("SELECT COUNT(*) FROM api_keys WHERE plan='refund' AND created>=?",
+                          (int(time.time()) - 86400,)).fetchone()
+        n = int((r or [0])[0] or 0)
+        out["refund_credits_24h"] = n
+        out["refunded"] = max(int(out.get("refunded") or 0), n)
+    except Exception:
+        pass
+    return out
+
+
+# Os handlers da fábrica nasceram no import (48.33) com o construtor anterior: reconstrói já.
+_factory_reload(force=True)
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -46998,4 +47380,5 @@ if _NEXUS_TAIL_OK is False:
 # v48.117.0-ALPHAGATE: /alpha-signal valida top_coins(20) antes de verify/settle, reutiliza o snapshot no handler, deixa replay/pending para o reconciliador e entra no COREGUARD; descrição pública passa a refletir os sinais de momentum realmente entregues, sem prometer score/IA inexistentes | base: v48.116.0-PHANTOMFIX
 # v48.118.0-CLEARPATH: /pay diz quando e por que a carteira não abriu (e o caminho sem ETH para conta inteligente), link da Phantom com ?ref= exigido pela documentação; pagamento assinado recusado antes do settle deixa 1 linha INFO com endpoint, rede, pagador e motivo; parada no pré-check, faixas de boot e 403 repetido da Pyth deixam de ser WARNING; radar ignora permutações de sufixo de fuzzer; /help e /pay (índice) gratuitos; Telegram distingue crédito de estorno antigo | base: v48.117.0-ALPHAGATE (GitHub 90d9911)
 # v48.119.0-CHAINPROOF: prova on-chain da Polygon volta a funcionar (polygon-rpc.com e rpc.ankr.com passaram a exigir chave; RPCs públicos sem chave da documentação oficial + POLYGON_RPC/ARBITRUM_RPC em lista); reconciliador com intervalo crescente de verdade (reserva o pendente, attempts sobe; antes 2 s fixos = 1.581 WARNING/53 min); pago e sem entrega há 10 min gera 1 alerta e entra em "Falhas (24h)" e no relatório diário; 202 settlement_pending deixa de ir para o cache de entrega (o retry com o mesmo payload volta a entregar); erro de RPC sem URL no log | base: v48.118.0-CLEARPATH (GitHub de9685c)
-# EOF-LOSBETO 48.119.0-CHAINPROOF — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# v48.120.0-TRUECACHE: a última cópia boa da fábrica (ex.: /telescope com a NASA fora) volta a ser vendida com stale/age_s no topo em vez de virar 503 + estorno, sem a 2ª espera de 20 s, e upstream fora sem cópia é recusado antes do 402 por 5 min; item de /bundle e /batch segue a política do próprio produto (last-good do top 50 da CoinGecko no /sentiment) e leva o próprio rótulo de frescor; Polygon com todos os RPCs em quarentena faz 1 sonda em vez de esperar 1 h; rodada do operador não dispara "ANOMALIA OPERACIONAL"; "estornadas" conta todo crédito de estorno; 429 da CoinGecko em INFO; /openapi.js fora do radar de produto; erro do upstream sem query no corpo | base: v48.119.0-CHAINPROOF (GitHub 55e9168)
+# EOF-LOSBETO 48.120.0-TRUECACHE — fim do arquivo (se esta linha faltar, a copia foi cortada)
