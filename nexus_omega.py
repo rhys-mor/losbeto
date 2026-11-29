@@ -1,7 +1,7 @@
 """
 Losbeto x402 — monolithic Flask service for Railway.
 
-Current release: 48.120.0-TRUECACHE.
+Current release: 48.121.0-DATAFIRST.
 Payment requirements are server-side. Delivery requires verified settlement, or a
 verified authorization covered by the signing wallet's prepaid plan (48.113), with
 a durable debit/delivery journal for crash recovery (48.114); pending payments are
@@ -11452,6 +11452,16 @@ def paid_endpoint(path):
                 _holder_gate = _v4108_holder_preflight()
                 if _holder_gate is not None:
                     _body, _code = _holder_gate
+                    _r = jsonify(_body)
+                    _r.status_code = _code
+                    _r.headers["Retry-After"] = str(_body["retry_after_seconds"])
+                    return _r
+
+            # v48.121.0: CoinGecko em 429 virava 503 + estorno DEPOIS de cobrar (/geo-alpha 29/nov)
+            if path in ("/geo-alpha", "/sentiment-consensus") and sig and sig != "mpp-tempo":
+                _src_gate = _v4121_source_preflight(path)
+                if _src_gate is not None:
+                    _body, _code = _src_gate
                     _r = jsonify(_body)
                     _r.status_code = _code
                     _r.headers["Retry-After"] = str(_body["retry_after_seconds"])
@@ -27064,7 +27074,11 @@ class TelegramBot:
             r = requests.get(f"https://api.telegram.org/bot{self.token}/getUpdates",
                 params={"offset": self.last_update + 1, "timeout": 30}, timeout=35)
             if not r.ok:
-                log.warning(f"TG getUpdates HTTP {r.status_code}: {r.text[:120]}")
+                # v48.121.0: 5xx do Telegram é passageiro (mesma regra da queda de rede, 48.115)
+                _tg5xx = 500 <= int(r.status_code) <= 599
+                self._poll_net_errs = (getattr(self, "_poll_net_errs", 0) + 1) if _tg5xx else 0
+                (log.info if (_tg5xx and self._poll_net_errs < 3) else log.warning)(
+                    f"TG getUpdates HTTP {r.status_code}: {r.text[:120]}")
                 time.sleep(5)
                 return
             self._poll_net_errs = 0          # v48.115.0: conexão voltou
@@ -41886,7 +41900,7 @@ _ops_validate = _v4843_ops_validate
 
 _v4842_sanitize_governance()
 
-VERSION = "48.120.0-TRUECACHE"
+VERSION = "48.121.0-DATAFIRST"
 
 
 import ipaddress as _ipaddr_w
@@ -47342,6 +47356,361 @@ def _v4104_failures_24h() -> dict:  # noqa: F811 — camada 48.120.0
 _factory_reload(force=True)
 
 
+# ============================================================================================
+# v48.121.0-DATAFIRST — camada (auditoria de 29/nov sobre a 48.120 em produção, GitHub dd139a0)
+# ============================================================================================
+# Produção 48.120 (28/nov 23:42 → 29/nov 02:49 UTC): 0 ERROR, 4 WARNING. A rodada Algorand do
+# indexador fechou 106/106; a da Base parou em 26/106 no /geo-alpha:
+#  - 00:30:40 /geo-alpha pago na Base → a CoinGecko respondeu 429 → 503 + estorno de $0.01. O
+#    produto lia /exchanges/{id} da CoinGecko a CADA chamada, sem cache, sem última leitura boa e
+#    sem pré-gate; foi o mesmo estorno de 20/nov (3×). A leitura de 23:56 (rodada Algorand) teria
+#    servido: volume 24 h agregado e trust score mudam devagar.
+#  - 23:59:23 /sentiment-consensus pago na Algorand com a CoinGecko em 429 nos 3 indicadores dela:
+#    entregou 200, mas o "Market Cap Momentum" saiu do JSON de ERRO do 429 (score 50, 0,00% em
+#    24 h, dominância do BTC 0,00%) — _sent_global não conferia o status HTTP. Era dado inventado
+#    dentro do consenso. Conferido o status, o produto teria 1 indicador (o Fear & Greed) e viraria
+#    503 + estorno — então ele ganha leitura compartilhada, última leitura boa por indicador e
+#    pré-gate, como o /geo-alpha.
+# Esta camada: leitura da CoinGecko compartilhada entre workers (5 min no /geo-alpha, 60 s no
+# conjunto do consenso), última leitura boa rotulada só para falha passageira (1 h no /geo-alpha,
+# 10 min por indicador do consenso) e pré-gate com pagamento anexado nos dois: sem dado, 503
+# grátis ANTES do settlement. Fora desta camada (patch): o bloco do pré-gate no fluxo pago e o 5xx
+# do getUpdates do Telegram.
+
+_V4121_GEO_UPSTREAM_PREV = Brain._geo_alpha_upstream     # leitura ao vivo validada (48.110)
+_V4121_COLLECT_PREV = _collect_sentiment
+_V4121_SENT_PREV = (_sent_global, _sent_breadth, _sent_volatility)   # liam o JSON do 429 como dado
+_V4121_GEO_FRESH_S = max(0, int(os.environ.get("GEO_ALPHA_CACHE_S", "300")))
+_V4121_GEO_LG_S = max(0, int(os.environ.get("GEO_ALPHA_LAST_GOOD_S", "3600")))
+_V4121_SENTC_CACHE_S = max(0, int(os.environ.get("SENTIMENT_CONSENSUS_CACHE_S", "60")))
+_V4121_SENTC_LG_S = max(0, int(os.environ.get("SENTIMENT_CONSENSUS_LAST_GOOD_S", "600")))
+_V4121_TRANSIENT_RE = re.compile(
+    r"HTTP (?:408|425|429|5\d\d)\b|Timeout|timed out|ConnectionError|Max retries|"
+    r"RemoteDisconnected|ProtocolError|ChunkedEncodingError|SSLError", re.I)
+
+
+def _v4121_geo_key(exchange):
+    return f"geo:ex:{str(exchange).lower()}"
+
+
+def _v4121_geo_read(exchange, max_age):
+    """Leitura validada guardada (de qualquer worker) com no máximo max_age s, ou None."""
+    if max_age <= 0:
+        return None
+    try:
+        rec = LEDGER.cache_get(_v4121_geo_key(exchange), int(max_age))
+        if not isinstance(rec, dict):
+            return None
+        ts, vol, trust = float(rec["ts"]), float(rec["volume"]), float(rec["trust"])
+        venue = rec.get("venue")
+        age = time.time() - ts
+        if (0 <= age <= max_age and math.isfinite(vol) and vol >= 0 and math.isfinite(trust)
+                and 0 <= trust <= 10 and (venue is None or (isinstance(venue, str) and len(venue) <= 100))):
+            return {"ts": ts, "volume": vol, "trust": (int(trust) if trust.is_integer() else trust),
+                    "venue": venue, "age_s": int(age)}
+    except Exception:
+        pass
+    return None
+
+
+def _v4121_geo_metrics(exchange):
+    """(volume, trust, venue, meta). Ordem: snapshot do pré-gate deste pedido → leitura
+    compartilhada de até GEO_ALPHA_CACHE_S → CoinGecko ao vivo → última leitura boa de até
+    GEO_ALPHA_LAST_GOOD_S, só se a falha ao vivo for passageira (429/408/425/5xx/rede)."""
+    try:
+        from flask import g as _g
+        snap = getattr(_g, "losbeto_geo_preflight", None)
+        if isinstance(snap, dict) and snap.get("exchange") == exchange:
+            return snap["data"]
+    except Exception:
+        pass
+    rec = _v4121_geo_read(exchange, _V4121_GEO_FRESH_S)
+    if rec:
+        return rec["volume"], rec["trust"], rec["venue"], {
+            "source_ts": int(rec["ts"]), "age_s": rec["age_s"], "stale": False}
+    try:
+        volume, trust, venue = _V4121_GEO_UPSTREAM_PREV(exchange)
+    except Exception as e:
+        err = _v4119_redact(e)[:200]
+        if _V4121_TRANSIENT_RE.search(err):
+            lg = _v4121_geo_read(exchange, _V4121_GEO_LG_S)
+            if lg:
+                log.info(f"🌍 /geo-alpha: {exchange} da última leitura boa ({lg['age_s']}s) — "
+                         f"CoinGecko: {err[:80]}")
+                return lg["volume"], lg["trust"], lg["venue"], {
+                    "source_ts": int(lg["ts"]), "age_s": lg["age_s"], "stale": True,
+                    "upstream_error": err[:120]}
+        raise RuntimeError(err)
+    now = time.time()
+    try:
+        LEDGER.cache_set(_v4121_geo_key(exchange), {"ts": now, "volume": volume,
+                                                    "trust": trust, "venue": venue})
+    except Exception:
+        pass
+    return volume, trust, venue, {"source_ts": int(now), "age_s": 0, "stale": False}
+
+
+def _v4121_geo_alpha():
+    """Mesmo produto e mesmos campos do /geo-alpha; a leitura passa por _v4121_geo_metrics e a
+    resposta declara data_ts/data_age_s. Leitura velha sai com stale/served_from/age_s no topo."""
+    market = request.args.get("market", "BR").strip().upper()
+    if market not in _GEO_ALPHA_MARKETS:
+        return {"error": "invalid_param", "param": "market", "received": market[:24],
+                "valid_markets": sorted(_GEO_ALPHA_MARKETS), "charged": False}
+    info = _GEO_ALPHA_MARKETS[market]
+    try:
+        volume, trust, venue_country, meta = _v4121_geo_metrics(info["exchange"])
+    except Exception as e:
+        log.warning(f"geo_alpha CoinGecko indisponível: {_v4119_redact(e)[:200]}")
+        return ({**info, "market": market, "error": "upstream_unavailable",
+                 "status": "upstream_unavailable", "charged": False,
+                 "retry_after_s": 60, "ts": int(time.time())}, 503)
+    out = {**info, "market": market, "market_country": info["country"],
+           "venue_country": venue_country, "volume_24h_btc": volume,
+           "volume_scope": "aggregate exchange volume across all pairs; not filtered by market currency",
+           "trust_score": trust, "source": "CoinGecko",
+           "data_ts": meta["source_ts"], "data_age_s": meta["age_s"],
+           "ts": int(time.time()), "provider": "Losbeto/CoinGecko"}
+    if meta.get("stale"):
+        out.update(stale=True, served_from="last-good cache", age_s=meta["age_s"],
+                   upstream_error=meta.get("upstream_error", ""),
+                   source="CoinGecko (last validated read)")
+    return out
+
+
+Brain.geo_alpha = staticmethod(_v4121_geo_alpha)
+_v4104_rebind("/geo-alpha", _v4121_geo_alpha)
+
+
+def _v4121_cg_json(path, params=None, timeout=5):
+    """GET na CoinGecko que FALHA em HTTP fora de 2xx. Antes o corpo do 429 era lido como dado:
+    em 28/nov 23:59 o /sentiment-consensus vendeu "Market Cap Momentum" = 50 (0,00% em 24 h,
+    dominância do BTC 0,00%) tirado do JSON de erro do rate limit. Com COINGECKO_API_KEY, usa a
+    cota da chave como o top 50 e o /geo-alpha: Demo primeiro; a raiz Pro só se a Demo recusar a
+    chave (400/401/403) — 429 ou 5xx na Demo não gastam uma segunda chamada."""
+    attempts = [("https://api.coingecko.com", {})]
+    if COINGECKO_KEY:
+        attempts = [("https://api.coingecko.com", {"x-cg-demo-api-key": COINGECKO_KEY}),
+                    ("https://pro-api.coingecko.com", {"x-cg-pro-api-key": COINGECKO_KEY})]
+    last = "CoinGecko unavailable"
+    for root, auth in attempts:
+        try:
+            r = requests.get(root + path, params=params, headers=(auth or None), timeout=timeout)
+        except requests.exceptions.Timeout:
+            last = "CoinGecko Timeout"
+            break
+        except requests.exceptions.ConnectionError:
+            last = "CoinGecko ConnectionError"
+            break
+        if r.ok:
+            return r.json()
+        last = f"CoinGecko HTTP {r.status_code}"
+        if r.status_code not in (400, 401, 403):
+            break
+    raise ValueError(last)
+
+
+def _sent_global():  # noqa: F811 — 48.121.0
+    d = (_v4121_cg_json("/api/v3/global", timeout=5) or {}).get("data")
+    if not isinstance(d, dict):
+        raise ValueError("global sem data")
+    chg = float(d["market_cap_change_percentage_24h_usd"])
+    dom = float((d.get("market_cap_percentage") or {})["btc"])
+    if not (math.isfinite(chg) and math.isfinite(dom) and 0 < dom <= 100):
+        raise ValueError("global inválido")
+    score = max(0.0, min(100.0, 50 + (chg / 5.0) * 50))
+    return {"score": round(score, 1), "mcap_change_24h_pct": round(chg, 2),
+            "btc_dominance_pct": round(dom, 2)}
+
+
+def _sent_breadth():  # noqa: F811 — 48.121.0
+    moedas = _v4121_cg_json("/api/v3/coins/markets",
+                            params={"vs_currency": "usd", "order": "market_cap_desc",
+                                    "per_page": 50, "page": 1}, timeout=6)
+    if not isinstance(moedas, list) or not moedas:
+        raise ValueError("markets vazio")
+    subiu = sum(1 for c in moedas if isinstance(c, dict)
+                and (c.get("price_change_percentage_24h") or 0) > 0)
+    pct = subiu / len(moedas) * 100
+    return {"score": round(pct, 1), "advancing": subiu, "universe": len(moedas),
+            "note": "share of top-50 assets up in 24h"}
+
+
+def _sent_volatility():  # noqa: F811 — 48.121.0
+    j = _v4121_cg_json("/api/v3/coins/bitcoin/market_chart",
+                       params={"vs_currency": "usd", "days": 14, "interval": "daily"}, timeout=6)
+    precos = [p[1] for p in ((j or {}).get("prices") or []) if p and len(p) > 1]
+    if len(precos) < 8:
+        raise ValueError("série curta")
+    rets = [(precos[i] / precos[i - 1] - 1) for i in range(1, len(precos)) if precos[i - 1]]
+    media = sum(rets) / len(rets)
+    dp = (sum((x - media) ** 2 for x in rets) / len(rets)) ** 0.5
+    vol_anual = dp * (365 ** 0.5) * 100
+    score = max(0.0, min(100.0, 100 - (vol_anual - 20) * 2))
+    return {"score": round(score, 1), "annualized_vol_pct": round(vol_anual, 1),
+            "note": "low volatility reads as complacency, high as stress"}
+
+
+def _collect_sentiment() -> list:  # noqa: F811 — 48.121.0
+    """Os 4 indicadores do /sentiment-consensus: snapshot do pré-gate deste pedido → conjunto
+    100% ao vivo compartilhado de até SENTIMENT_CONSENSUS_CACHE_S → coleta ao vivo; indicador que
+    falhou por motivo passageiro usa a última leitura boa DELE (até SENTIMENT_CONSENSUS_LAST_GOOD_S),
+    rotulada no próprio indicador e em input_freshness."""
+    try:
+        from flask import g as _g
+    except Exception:
+        _g = None
+    try:
+        snap = getattr(_g, "losbeto_sentc_preflight", None) if _g is not None else None
+        if isinstance(snap, list):
+            return [dict(i) for i in snap]
+    except Exception:
+        pass
+    if _V4121_SENTC_CACHE_S > 0:
+        try:
+            got = LEDGER.cache_get("sentc:indicators", _V4121_SENTC_CACHE_S)
+            if isinstance(got, list) and sum(1 for i in got if isinstance(i, dict) and i.get("ok")) >= 2:
+                return [dict(i) for i in got if isinstance(i, dict)]
+        except Exception:
+            pass
+    ind = [dict(i) for i in _V4121_COLLECT_PREV()]
+    now = time.time()
+    for reg in ind:
+        if reg.get("ok") and reg.get("type"):
+            try:
+                LEDGER.cache_set(f"sentc:last:{reg['type']}", {"ts": now, "reg": reg})
+            except Exception:
+                pass
+    used = []
+    if _V4121_SENTC_LG_S > 0:
+        for idx, reg in enumerate(ind):
+            if reg.get("ok") or not _V4121_TRANSIENT_RE.search(str(reg.get("error") or "")):
+                continue
+            try:
+                lg = LEDGER.cache_get(f"sentc:last:{reg.get('type')}", _V4121_SENTC_LG_S)
+                age = now - float(lg["ts"]) if isinstance(lg, dict) else -1
+                old = lg.get("reg") if isinstance(lg, dict) else None
+                if not (isinstance(old, dict) and old.get("ok") and 0 <= age <= _V4121_SENTC_LG_S):
+                    continue
+            except Exception:
+                continue
+            r2 = dict(old)
+            r2.update(stale=True, age_s=int(age), served_from="last-good",
+                      live_error=str(reg.get("error") or "")[:60])
+            ind[idx] = r2
+            used.append((str(r2.get("indicator") or reg.get("type")), int(age)))
+    if used:
+        try:
+            si = getattr(_g, "_v4115_stale_inputs", None) or {}
+            si["sentiment_indicators"] = {
+                "live": False, "age_s": max(a for _n, a in used),
+                "indicators": [n for n, _a in used],
+                "source": "CoinGecko — last validated reading of each indicator",
+                "reason": "transient live-source failure during this call"}
+            _g._v4115_stale_inputs = si
+        except Exception:
+            pass
+        ev = getattr(_V4104_UPL, "events", None)
+        if isinstance(ev, list):          # prova do dado servido (padrão da 48.115)
+            _v4111_ev_add(ev, "cache:sentc:last-good", True)
+        log.info(f"🧭 /sentiment-consensus: {len(used)} indicador(es) da última leitura boa "
+                 f"(até {max(a for _n, a in used)}s) — falha passageira da fonte ao vivo")
+    elif _V4121_SENTC_CACHE_S > 0 and sum(1 for i in ind if i.get("ok")) >= 2:
+        try:
+            LEDGER.cache_set("sentc:indicators", ind)
+        except Exception:
+            pass
+    return ind
+
+
+def _v4121_payment_seen(path):
+    """Replay/pendente vai para o reconciliador, nunca vira charged:false (regra da 48.117)."""
+    sig = (request.headers.get("PAYMENT-SIGNATURE") or request.headers.get("X-PAYMENT") or "").strip()
+    if not sig:
+        return False
+    try:
+        if LEDGER.replay_seen(hashlib.sha256(sig.encode()).hexdigest()):
+            return True
+    except Exception as e:
+        log.warning(f"pré-gate {path}: estado local do pagamento indisponível: {e}")
+        return None
+    try:
+        pdata = json.loads(base64.b64decode(sig).decode())
+        fp = _payment_fingerprint(pdata) if isinstance(pdata, dict) else ""
+    except Exception:
+        return False
+    if not fp:
+        return False
+    try:
+        return bool(LEDGER.payment_fingerprint_lookup(fp) or LEDGER.pending_get(fp))
+    except Exception as e:
+        log.warning(f"pré-gate {path}: estado local do pagamento indisponível: {e}")
+        return None
+
+
+def _v4121_refusal(missing, retry):
+    return ({"status": "upstream_unavailable", "error": "required_market_data_unavailable",
+             "charged": False, "settlement_attempted": False, "missing": missing,
+             "note": ("No settlement was attempted; the attached payment was not verified or "
+                      "captured. Retry with the same payment after the upstream recovers."),
+             "retry_after_seconds": int(max(5, min(300, retry))), "provider": f"Losbeto/{VERSION}",
+             "ts": int(time.time())}, 503)
+
+
+def _v4121_cg_wait():
+    left = 0.0
+    try:
+        left = max(float(_V4111_RL_UNTIL.get(h, 0.0)) - time.time()
+                   for h in ("api.coingecko.com", "pro-api.coingecko.com"))
+    except Exception:
+        pass
+    return int(left) + 1 if left > 0 else 60
+
+
+def _v4121_source_preflight(path):
+    """Com pagamento x402 anexado, ANTES de verify/settlement: o dado que o produto precisa
+    existe (ao vivo, compartilhado ou última leitura boa rotulada)? Se não, 503 grátis."""
+    seen = _v4121_payment_seen(path)
+    if seen is None:
+        res = ({"status": "unavailable", "error": "payment_state_unavailable",
+                "new_payment_required": False, "retry_after_seconds": 30,
+                "note": ("The local payment state could not be checked safely. Retry this same "
+                         "request and payment payload; do not create a new payment."),
+                "provider": f"Losbeto/{VERSION}", "ts": int(time.time())}, 503)
+    elif seen:
+        res = None
+    elif path == "/geo-alpha":
+        res = None
+        info = _GEO_ALPHA_MARKETS.get(request.args.get("market", "BR").strip().upper())
+        if info:                       # mercado inválido já saiu 400 no pré-check de parâmetro
+            try:
+                data = _v4121_geo_metrics(info["exchange"])
+                from flask import g as _g
+                _g.losbeto_geo_preflight = {"exchange": info["exchange"], "data": data}
+            except Exception as e:
+                log.info(f"pré-gate /geo-alpha: CoinGecko indisponível ({_v4119_redact(e)[:100]}) e "
+                         f"sem leitura boa de até {_V4121_GEO_LG_S}s; settlement não tentado")
+                res = _v4121_refusal(["coingecko_exchange_metrics"], _v4121_cg_wait())
+    elif path == "/sentiment-consensus":
+        ind = _collect_sentiment()
+        if sum(1 for i in ind if i.get("ok")) >= 2:
+            from flask import g as _g
+            _g.losbeto_sentc_preflight = [dict(i) for i in ind]
+            res = None
+        else:
+            log.info("pré-gate /sentiment-consensus: menos de 2 indicadores responderam; "
+                     "settlement não tentado")
+            res = _v4121_refusal([i.get("indicator") for i in ind if not i.get("ok")] or
+                                 ["sentiment_indicators"], _v4121_cg_wait())
+    else:
+        res = None
+    try:
+        _v4111_pregate_record(path, res is not None)
+    except Exception as e:
+        log.debug(f"pregate watch {path}: {e}")
+    return res
+
+
 def _v4885_tail_check(path=None):
     """True: a última linha é o marcador. False: arquivo cortado. None: não deu para ler."""
     try:
@@ -47381,4 +47750,5 @@ if _NEXUS_TAIL_OK is False:
 # v48.118.0-CLEARPATH: /pay diz quando e por que a carteira não abriu (e o caminho sem ETH para conta inteligente), link da Phantom com ?ref= exigido pela documentação; pagamento assinado recusado antes do settle deixa 1 linha INFO com endpoint, rede, pagador e motivo; parada no pré-check, faixas de boot e 403 repetido da Pyth deixam de ser WARNING; radar ignora permutações de sufixo de fuzzer; /help e /pay (índice) gratuitos; Telegram distingue crédito de estorno antigo | base: v48.117.0-ALPHAGATE (GitHub 90d9911)
 # v48.119.0-CHAINPROOF: prova on-chain da Polygon volta a funcionar (polygon-rpc.com e rpc.ankr.com passaram a exigir chave; RPCs públicos sem chave da documentação oficial + POLYGON_RPC/ARBITRUM_RPC em lista); reconciliador com intervalo crescente de verdade (reserva o pendente, attempts sobe; antes 2 s fixos = 1.581 WARNING/53 min); pago e sem entrega há 10 min gera 1 alerta e entra em "Falhas (24h)" e no relatório diário; 202 settlement_pending deixa de ir para o cache de entrega (o retry com o mesmo payload volta a entregar); erro de RPC sem URL no log | base: v48.118.0-CLEARPATH (GitHub de9685c)
 # v48.120.0-TRUECACHE: a última cópia boa da fábrica (ex.: /telescope com a NASA fora) volta a ser vendida com stale/age_s no topo em vez de virar 503 + estorno, sem a 2ª espera de 20 s, e upstream fora sem cópia é recusado antes do 402 por 5 min; item de /bundle e /batch segue a política do próprio produto (last-good do top 50 da CoinGecko no /sentiment) e leva o próprio rótulo de frescor; Polygon com todos os RPCs em quarentena faz 1 sonda em vez de esperar 1 h; rodada do operador não dispara "ANOMALIA OPERACIONAL"; "estornadas" conta todo crédito de estorno; 429 da CoinGecko em INFO; /openapi.js fora do radar de produto; erro do upstream sem query no corpo | base: v48.119.0-CHAINPROOF (GitHub 55e9168)
-# EOF-LOSBETO 48.120.0-TRUECACHE — fim do arquivo (se esta linha faltar, a copia foi cortada)
+# v48.121.0-DATAFIRST: /geo-alpha lê a CoinGecko com cache compartilhado de 5 min e última leitura boa rotulada de até 1 h (só em falha passageira) e, com pagamento anexado, confere o dado ANTES do settlement — CoinGecko em 429 deixa de virar 503 + estorno; /sentiment-consensus para de ler o JSON de erro do 429 como "Market Cap Momentum" (score 50, 0%, dominância 0%), ganha 60 s de leitura compartilhada, última leitura boa por indicador (10 min, rotulada) e o mesmo pré-gate; 5xx passageiro do getUpdates do Telegram em INFO | base: v48.120.0-TRUECACHE (GitHub dd139a0)
+# EOF-LOSBETO 48.121.0-DATAFIRST — fim do arquivo (se esta linha faltar, a copia foi cortada)
